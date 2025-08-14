@@ -17,7 +17,7 @@ embedder = SentenceTransformer(EMBED_MODEL)
 st.set_page_config(page_title="StudyMate PDF QA", layout="wide")
 st.title("📚 StudyMate - PDF Question Answering")
 
-uploaded_files = st.sidebar.file_uploader("Upload PDF files", type="pdf", accept_multiple_files=True)
+uploaded_files = st.sidebar.file_uploader ("Upload PDF files", type="pdf", accept_multiple_files=True)
 
 if uploaded_files:
     all_text = ""
