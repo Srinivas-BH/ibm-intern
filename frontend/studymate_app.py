@@ -48,4 +48,4 @@ if uploaded_files:
                 else:
                     st.error(f"Backend error: {res.text}")
             except Exception as e:
-                st.error(f"Request failed: {str(e)}")
+                st.error(f"Request failed: {str(e)}") 
