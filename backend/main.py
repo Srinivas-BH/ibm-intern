@@ -1,95 +1,105 @@
 import os
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel
 from typing import List
-from huggingface_hub import InferenceClient
+from backend import utils
 
-# Load environment variables
-load_dotenv()
-HF_TOKEN = os.getenv("HF_TOKEN")
-MODEL_ID = os.getenv("MODEL_ID", "ibm-granite/granite-1b-instruct")
+app = FastAPI(title="StudyMate Backend")
 
-# FastAPI app
-app = FastAPI(title="StudyMate Granite Backend", version="1.0.0")
-
-# Allow frontend to connect
+# Configure CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # for local testing
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Request/Response Models
-class GenerateRequest(BaseModel):
-    question: str = Field(..., description="User question")
-    contexts: List[str] = Field(..., description="Top retrieved chunks")
-    max_tokens: int = 256
-    temperature: float = 0.2
-    top_p: float = 0.95
+# In-memory document store
+_STORE = {
+    "chunks": [],
+    "index": None,
+    "ready": False
+}
 
-class GenerateResponse(BaseModel):
-    answer: str
-    model: str = MODEL_ID
+class AskPayload(BaseModel):
+    question: str
+    top_k: int = 3
 
-# Hugging Face Client
-_client = None
-def get_client():
-    global _client
-    if _client is None:
-        if not HF_TOKEN:
-            return None
-        try:
-            _client = InferenceClient(model=MODEL_ID, token=HF_TOKEN)
-        except Exception as e:
-            print("[backend] Failed to initialize InferenceClient:", e)
-            return None
-    return _client
-
-def build_prompt(contexts, question):
-    cblock = "\n\n".join([f"[{i+1}] {c}" for i, c in enumerate(contexts)])
-    return (
-        "You are StudyMate, an academic assistant. Answer ONLY using the provided CONTEXT. "
-        "If the answer is not in the context, say you don't know. Cite supporting snippets with bracket numbers like [1], [2].\n\n"
-        f"CONTEXT:\n{cblock}\n\nQUESTION:\n{question}\n\n"
-        "Keep the answer concise (3-8 sentences). Include citations like [1] when using context."
-    )
+@app.get("/")
+async def root():
+    return {"message": "StudyMate Backend is running"}
 
 @app.get("/healthz")
-def healthz():
+async def health_check():
     return {
-        "status": "ok" if HF_TOKEN else "no_token",
-        "model": MODEL_ID,
-        "hf_token_configured": bool(HF_TOKEN)
+        "status": "ok",
+        "ready": _STORE["ready"],
+        "model": "local",
+        "embedder": "tfidf"
     }
 
-@app.post("/generate", response_model=GenerateResponse)
-def generate(req: GenerateRequest):
-    client = get_client()
-    if client is None:
-        raise HTTPException(status_code=500, detail="HF_TOKEN not configured or InferenceClient failed.")
-
-    prompt = build_prompt(req.contexts, req.question)
+@app.post("/upload_pdf")
+async def upload_pdf(file: UploadFile = File(...)):
     try:
-        out = client.text_generation(
-            prompt,
-            max_new_tokens=req.max_tokens,
-            temperature=req.temperature,
-            top_p=req.top_p,
-            return_full_text=False
-        )
-
-        answer = out if isinstance(out, str) else (
-            out[0].get("generated_text", "") if isinstance(out, list) and out else getattr(out, "generated_text", "")
-        )
-
-        if not answer.strip():
-            raise HTTPException(status_code=502, detail="Empty response from model.")
-
-        return GenerateResponse(answer=answer.strip(), model=MODEL_ID)
-
+        # Read PDF with 10MB limit
+        content = await file.read(10 * 1024 * 1024)
+        
+        # Process in background threads
+        text = await run_in_threadpool(utils.extract_text_from_pdf, content)
+        chunks = await run_in_threadpool(utils.chunk_text, text)
+        
+        # Update vocabulary with document text
+        await run_in_threadpool(utils.embedder.fit, chunks)
+        
+        # Create embeddings and index
+        embeddings = await run_in_threadpool(utils.embedder.encode, chunks, True)
+        index = await run_in_threadpool(utils.build_faiss_index, embeddings)
+        
+        _STORE.update({
+            "chunks": chunks,
+            "index": index,
+            "ready": True
+        })
+        
+        return {
+            "status": "success",
+            "chunks": len(chunks),
+            "avg_chunk_size": sum(len(c) for c in chunks) // len(chunks) if chunks else 0
+        }
+        
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Generation error: {repr(e)}")
+        raise HTTPException(500, detail=str(e))
+
+@app.post("/ask_question")
+async def ask_question(payload: AskPayload):
+    if not _STORE["ready"]:
+        raise HTTPException(400, detail="Upload a PDF first")
+    
+    try:
+        # Find relevant chunks
+        contexts, scores = await run_in_threadpool(
+            utils.find_relevant_chunks,
+            payload.question,
+            _STORE["index"],
+            _STORE["chunks"],
+            payload.top_k
+        )
+        
+        # Generate answer
+        answer, meta = await run_in_threadpool(
+            utils.generate_answer,
+            payload.question,
+            contexts
+        )
+        
+        return {
+            "answer": answer,
+            "sources": [{"chunk": c, "score": float(s)} for c, s in zip(contexts, scores)],
+            "meta": meta
+        }
+        
+    except Exception as e:
+        raise HTTPException(500, detail=str(e))
